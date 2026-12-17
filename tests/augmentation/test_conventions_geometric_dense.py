@@ -260,6 +260,95 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(padded, expected, atol=2e-3, rtol=0)
         assert len(output.to_tensor(mode="xywh")[1]) == 1
 
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize("padding", ["zeros", "border", "reflection"])
+    def test_convention_tps_mask_nearest(self, device, dtype, align_corners, padding):
+        # A uniform displacement of all five controls is a translation. Moving right by 1.75 pixels
+        # makes column 2 read column .25: bilinear gives .25 / 4, nearest takes the first label.
+        image = (torch.arange(5, device=device, dtype=dtype) / 4).expand(1, 1, 3, 5)
+        mask = torch.tensor([4097, 7, 11, 13, 23], device=device).expand(1, 1, 3, 5)
+        child = K.RandomThinPlateSpline(scale=0, align_corners=align_corners, padding_mode=padding, p=1)
+        seq = K.AugmentationSequential(child, data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        draw = params[0].data
+        span = 4 if align_corners else 5
+        draw["dst"] = draw["src"] + draw["src"].new_tensor([3.5 / span, 0])
+        warped, labels = seq(image, mask, params=params)
+        # Reflection occurs about the corner pixel centers or the outside edges, respectively.
+        left = {"zeros": [0, 0], "border": [4097, 4097], "reflection": [11, 7] if align_corners else [7, 4097]}
+        expected = mask.new_tensor(left[padding] + [4097, 7, 11]).expand_as(mask)
+        self.assert_close(labels, expected, rtol=0, atol=0)
+        self.assert_close(warped[0, 0, 1, 2], image.new_tensor(0.0625))
+
+    @pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
+    @pytest.mark.parametrize("mask_dtype", [torch.uint8, torch.bool, torch.float32])
+    def test_tps_mask_replay(self, device, dtype, probability, mask_dtype):
+        image = torch.zeros(2, 1, 9, 11, device=device, dtype=dtype)
+        image[:, :, 4, 5] = 1
+        mask = (image * 7).to(mask_dtype)
+        child = K.RandomThinPlateSpline(scale=0, p=probability)
+        seq = K.AugmentationSequential(child, data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        draw = params[0].data
+        # Move just the central control, so this tests a non-affine spline. At the destination
+        # control the pullback must read the original central pixel exactly.
+        draw["dst"][:, 4, 0] = draw["dst"].new_tensor([2 / 11, -2 / 11])
+        if probability == 0.5:
+            draw["batch_prob"] = torch.tensor([1.0, 0.0])
+        warped, labels = seq(image, mask, params=params)
+        replay = seq(mask, data_keys=["mask"], params=seq._params)
+        self.assert_close(replay, labels, atol=0, rtol=0)
+        assert labels.dtype == mask_dtype
+        for row, column in enumerate([6, 4]):
+            if probability == 0 or (probability == 0.5 and row == 1):
+                self.assert_close(labels[row], mask[row], atol=0, rtol=0)
+                self.assert_close(warped[row], image[row])
+            else:
+                self.assert_close(labels[row, 0, 4, column], mask[row, 0, 4, 5])
+                self.assert_close(warped[row, 0, 4, column], image[row, 0, 4, 5])
+                assert labels[row, 0, 4, 5] == 0
+
+    @pytest.mark.parametrize("as_list", [False, True])
+    def test_tps_masks_follow_nested_image_overrides(self, device, dtype, as_list):
+        image = torch.zeros(2, 1, 5, 5, device=device, dtype=dtype)
+        image[..., 2, 2] = 1
+        mask = image.to(torch.int64)
+        child = K.RandomThinPlateSpline(scale=0, p=1)
+        controls = child.forward_parameters(image.shape)["src"]
+        # With align_corners=True each step of .5 is one pixel on this canvas.
+        dst = controls + controls.new_tensor([[1.0, 0], [-1.0, 0]])[:, None]
+        seq = K.AugmentationSequential(
+            K.ImageSequential(child),
+            data_keys=["input", "mask"],
+            extra_args={DataKey.INPUT: {"dst": dst, "align_corners": True}},
+        )
+        masks = [mask[:1], torch.cat([mask[1:], 2 * mask[1:]], dim=1)] if as_list else mask
+        warped, labels = seq(image, masks)
+        expected = torch.zeros_like(mask)
+        expected[0, 0, 2, 4] = expected[1, 0, 2, 0] = 1
+        if as_list:
+            self.assert_close(labels[0], expected[:1], atol=0, rtol=0)
+            self.assert_close(labels[1], torch.cat([expected[1:], 2 * expected[1:]], dim=1), atol=0, rtol=0)
+        else:
+            self.assert_close(labels, expected, atol=0, rtol=0)
+        self.assert_close(warped, expected.to(dtype))
+
+    def test_tps_mask_dynamo(self, device, dtype, torch_optimizer):
+        child = K.RandomThinPlateSpline(scale=0, p=0.5)
+        seq = K.AugmentationSequential(child, data_keys=["input", "mask"])
+        image = torch.rand(2, 1, 9, 11, device=device, dtype=dtype)
+        mask = torch.arange(198, device=device).reshape_as(image)
+        params = seq.forward_parameters(image.shape)
+        draw = params[0].data
+        draw["dst"][:, 4, 0] = 2 / 11
+        compiled = torch_optimizer(seq, fullgraph=True)
+        for gate in ([1.0, 0.0], [0.0, 1.0]):
+            draw["batch_prob"] = torch.tensor(gate)
+            expected_image, expected_mask = seq(image, mask, params=params)
+            actual_image, actual_mask = compiled(image, mask, params=params)
+            self.assert_close(actual_image, expected_image)
+            self.assert_close(actual_mask, expected_mask, atol=0, rtol=0)
+
     def test_tps_annotations_dynamo(self, device, dtype, torch_optimizer):
         image = torch.zeros(2, 1, 9, 11, device=device, dtype=dtype)
         keypoints = image.new_tensor([[[5, 4]], [[4, 3]]])

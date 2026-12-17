@@ -99,6 +99,9 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
     if isinstance(module, K.RandomThinPlateSpline):
         # Unpack only at the TPS child. Other children may also use a parameter named src or dst.
         image_options = filtered.pop(_TPS_IMAGE_OPTIONS, {})
+        # The default mask override is None. TPS must use the child's pixel convention in that case.
+        if filtered.get("align_corners") is None:
+            filtered.pop("align_corners", None)
         filtered = {**filtered, **image_options}
     return filtered
 
@@ -334,7 +337,7 @@ class AugmentationSequentialOps:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if tps_options and op in (BoxSequentialOps, KeypointSequentialOps):
+            if tps_options and op in (BoxSequentialOps, KeypointSequentialOps, MaskSequentialOps):
                 # Carry the image options through nested containers without applying them to sibling transforms.
                 extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: tps_options}
             if dcate.name == "MASK" and isinstance(inp, list):
@@ -654,10 +657,15 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             ):
                 extra_args = cls._mask_extra_args(module, extra_args)
                 transform = cls.get_transform_matrix(module, param, input)
+            mask_params = params
+            if isinstance(module, K.RandomThinPlateSpline):
+                # Slice batched control overrides along with the draw for each instance-mask list item.
+                controls = {key: extra_args.pop(key) for key in ("src", "dst") if key in extra_args}
+                mask_params = {**params, **controls}
             output = [
                 module.transform_masks(
                     inp,
-                    params=cls._sample_params(params, i),
+                    params=cls._sample_params(mask_params, i),
                     flags=module.flags,
                     transform=transform[i : i + 1] if transform is not None else None,
                     **extra_args,

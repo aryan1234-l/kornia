@@ -144,7 +144,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     merging into it, so an override that omits a key drops that key's default. An empty dict
                     is falsy and restores the default. ``DataKey.IMAGE`` honours both entries.
                     :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``, ``src``
-                    and ``dst`` overrides for its boxes and keypoints. For ``DataKey.MASK`` on a 2D geometric
+                    and ``dst`` overrides for its masks, boxes and keypoints. For ``DataKey.MASK`` on a 2D geometric
                     augmentation that uses the base mask path the ``resample`` entry is honoured in both directions,
                     and a dict without one resamples masks with nearest neighbour. ``align_corners`` is
                     handler-dependent: some warps honor it, but resize mask paths replace it.
@@ -234,7 +234,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         is in the pipeline, including nested containers. This check reads the pipeline, not the sampled gates:
         it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
-        :class:`~kornia.augmentation.RandomElasticTransform` and raises on the other two
+        :class:`~kornia.augmentation.RandomElasticTransform` and :class:`~kornia.augmentation.RandomThinPlateSpline`.
+        :class:`~kornia.augmentation.RandomFisheye` raises on masks
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::

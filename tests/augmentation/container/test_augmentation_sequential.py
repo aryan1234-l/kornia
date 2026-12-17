@@ -567,16 +567,19 @@ class TestAugmentationSequential:
         with pytest.raises(NotImplementedError, match="3d mask"):
             aug(mask, params=aug._params, data_keys=["mask"])
 
-    def test_call_time_data_keys_are_restored_after_forward_exception(self, device, dtype):
+    def test_call_time_data_keys_are_restored_after_forward_exception(self, device, dtype, monkeypatch):
         image = torch.rand(1, 3, 16, 20, device=device, dtype=dtype)
         mask = torch.ones(1, 1, 16, 20, device=device, dtype=dtype)
 
-        aug = K.AugmentationSequential(
-            K.RandomThinPlateSpline(p=1.0),
-            data_keys=["input"],
-        )
+        # Trigger an error inside mask dispatch independently of which transforms support masks.
+        def fail_mask(*args, **kwargs):
+            raise RuntimeError("mask dispatch failed")
 
-        with pytest.raises(NotImplementedError):
+        child = K.RandomHorizontalFlip(p=1.0)
+        monkeypatch.setattr(child, "transform_masks", fail_mask)
+        aug = K.AugmentationSequential(child, data_keys=["input"])
+
+        with pytest.raises(RuntimeError, match="mask dispatch failed"):
             aug(image, mask, data_keys=["input", "mask"])
 
         assert aug.transform_op.data_keys == aug.data_keys
@@ -3120,37 +3123,19 @@ class TestConventionAugmentationSequential(BaseTester):
         assert bool(((out == 0) | (out == 1)).all())
         assert aug.flags["resample"] == Resample.BILINEAR
 
-    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
-    def test_unsupported_non_rigid_mask_reports_augmentation_4420(self, augmentation, p, device, dtype):
-        if augmentation == "RandomThinPlateSpline":
-            aug = K.RandomThinPlateSpline(p=p)
-        else:
-            aug = K.RandomFisheye(
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
-                p=p,
-            )
+    def test_unsupported_non_rigid_mask_reports_augmentation_4420(self, p, device, dtype):
+        aug = self._non_rigid_warp("RandomFisheye", p, device, dtype)
         image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
         mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
-        with pytest.raises(NotImplementedError, match=rf"{augmentation}.*mask.*4420"):
+        with pytest.raises(NotImplementedError, match=r"RandomFisheye.*mask.*4420"):
             K.AugmentationSequential(aug, data_keys=["input", "mask"])(image, mask)
 
-    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
     @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
-    def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, augmentation, method, device, dtype):
-        # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.
-        if augmentation == "RandomThinPlateSpline":
-            aug = K.RandomThinPlateSpline()
-        else:
-            aug = K.RandomFisheye(
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
-            )
+    def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, method, device, dtype):
+        aug = self._non_rigid_warp("RandomFisheye", 1.0, device, dtype)
         mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
-        with pytest.raises(NotImplementedError, match=rf"{augmentation}.*mask.*4420"):
+        with pytest.raises(NotImplementedError, match=r"RandomFisheye.*mask.*4420"):
             getattr(aug, method)(mask, {}, aug.flags)
 
     @staticmethod
@@ -3235,8 +3220,6 @@ class TestConventionAugmentationSequential(BaseTester):
             aug.apply_transform_box(boxes, {}, aug.flags)
 
     def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
-        # Masks are untouched by the keypoint and box refusal: `RandomElasticTransform` resamples a mask through
-        # the image's displacement field (nearest), and `RandomThinPlateSpline` / `RandomFisheye` raise on one.
         # Seed zero and a checkerboard with a stronger displacement expose both the image and mask warp.
         torch.manual_seed(0)
         aug = K.AugmentationSequential(
@@ -3248,17 +3231,6 @@ class TestConventionAugmentationSequential(BaseTester):
         out_img, out_mask = aug(img, mask)
         assert (out_img - img).abs().max().item() > 0.1  # the image really moved
         assert (out_mask != mask).sum().item() > 0  # and so did the mask, through the same displacement field
-        for factory in (
-            lambda: K.RandomThinPlateSpline(p=1.0),
-            lambda: K.RandomFisheye(
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
-                p=1.0,
-            ),
-        ):
-            with pytest.raises(NotImplementedError):
-                K.AugmentationSequential(factory(), data_keys=["input", "mask"])(img, mask)
 
     @pytest.mark.parametrize("data_style", ["image", "list", "dict", "dict_mask_first"])
     def test_show_and_save_render_a_detached_image_4835(self, data_style, tmp_path, device, dtype):

@@ -556,8 +556,8 @@ Augmentations
 - :class:`kornia.augmentation.RandomThinPlateSpline` moves keypoints and boxes with the image.
   A pipeline that contains :class:`kornia.augmentation.RandomElasticTransform`
   or :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic warps masks.
-  Thin-plate spline and fisheye raise on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``. Elastic and thin-plate spline warp masks.
+  Thin-plate spline uses nearest sampling for labels. Fisheye raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills
